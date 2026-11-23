@@ -1849,7 +1849,10 @@
             (cons (list cur "this page — refetch")
                   (filter (lambda (e) (not (equal? (car e) cur)))
                           (web--visited)))
+            ;; substring, not flex: a word is a subsequence of almost any
+            ;; long URL, and RET would take that row over what was typed
             (list (list 'match-hint 1)
+                  (list 'completion-style 'substring)
                   (list 'confirm
                         (lambda (url)
                           (let ((u (string-trim url)))
