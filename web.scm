@@ -2690,6 +2690,7 @@ the tabs. C-s searches to any link.")
 ;; (TAB-ID . TAB) from browser-tab-memory: heap and nodes, read after the
 ;; tabs because a frozen tab can take seconds to answer
 (define web--browsers-mem '())
+(define web--browsers-thumbs '())
 
 (define (web--browsers-seen)
   "the browser windows seen before, kept across restarts"
@@ -3025,12 +3026,14 @@ the tabs. C-s searches to any link.")
          (frame (plist-get row 'frame))
          (chat (plist-get row 'chat))
          (text (assoc id web--browsers-text))
+         (thumb-url (let ((tu (assoc id web--browsers-thumbs))) (and tu (cdr tu))))
          (head (let ((n (line! title)))
                  (stop (component 'ui/title
                          (list 'text title
                                'badge (cond (frame "compos") ((plist-get row 'active) "front") (else ""))
                                'tone (if frame "info" "good")))
                        "Title" n n)))
+         (thumb (and thumb-url (list 'tag "img" 'class "browsers-thumb" 'attrs (list (list "src" thumb-url) (list "alt" "")))))
          (meta (component 'ui/meta
                  (list 'segs (list (list "" (web--host url)) '("c-sep" "  ·  ") (list "c-dim" (plist-get row 'wlabel))))))
          (actions (component 'ui/actions
@@ -3058,7 +3061,7 @@ the tabs. C-s searches to any link.")
                                                  'text (if text (cdr text) "reading…")))))
                        "Text" n n))))
     (list (string-join (reverse lines) "\n")
-          (list (component 'ui/page (list 'body (list head meta actions details body)))))))
+          (list (component 'ui/page (list 'body (filter (lambda (x) x) (list head thumb meta actions details body))))))))
 
 (define (web--browsers-draw! buf row)
   (let ((page (web--browsers-page row)))
@@ -3087,6 +3090,18 @@ the tabs. C-s searches to any link.")
           (let ((buf (web--browsers-detail-buffer row)))
             (when (buffer-known? buf)
               (web--browsers-draw! buf (buffer-local-value 'browsers-tab buf)))))))))
+(define (web--browsers-thumb-fetch! row)
+  "capture the tab once as a small JPEG, then draw it on its page"
+  (let ((id (plist-get row 'id)))
+    (tab-cdp id "Page.captureScreenshot" (list 'format "jpeg" 'quality 40)
+      (lambda (r)
+        (let* ((result (and (pair? r) (plist-get r 'result)))
+               (data (and (pair? result) (plist-get result 'data)))
+               (url (and (string? data) (string-append "data:image/jpeg;base64," data))))
+          (set! web--browsers-thumbs (cons (cons id url) web--browsers-thumbs))
+          (let ((buf (web--browsers-detail-buffer row)))
+            (when (buffer-known? buf)
+              (web--browsers-draw! buf (buffer-local-value 'browsers-tab buf)))))))))
 
 (effects! '(write external display))
 
@@ -3104,6 +3119,7 @@ the tabs. C-s searches to any link.")
       (buffer-set-local! buf 'browsers-list list-buf)
       (web--browsers-draw! buf row)
       (unless (assoc (plist-get row 'id) web--browsers-text) (web--browsers-read-text! row))
+      (unless (assoc (plist-get row 'id) web--browsers-thumbs) (web--browsers-thumb-fetch! row))
       (display-buffer-detail! buf list-buf))))
 
 (define (web--browsers-refresh! buf)
@@ -3304,6 +3320,9 @@ the tabs. C-s searches to any link.")
 (define-command "browsers-refresh" "Ask the browser for its windows and tabs again"
   (lambda () (web--browsers-refresh! (web--browsers-list)))
   'modes '(browsers-mode browsers-detail-mode))
+(define-style! 'browsers-thumb "
+.browsers-thumb { display: block; width: 100%; max-height: 220px; object-fit: cover; object-position: top; border: 1px solid var(--border-bg); border-radius: 4px; margin: 4px 0 10px; background: var(--hl-line-bg); }
+")
 
 (public! 'browsers-show-detail!
   "(browsers-show-detail! ROW) — show the page of browser tab ROW beside the M-x browsers list")
