@@ -1924,7 +1924,14 @@
 ;; A site may forbid every frame: X-Frame-Options, or a CSP whose
 ;; frame-ancestors does not admit everyone. The browser would draw its
 ;; refusal, so the page view is not offered there. One request per
-;; host answers it, and the answer holds for the session.
+;; host answers it, and the answer holds for the session. When the
+;; compos browser extension is connected and browse-frame-via-extension
+;; is on, the extension strips those headers on compos sub-frames, so
+;; every site can open in the page view.
+(defcustom 'browse-frame-via-extension #t
+  "Show sites that send X-Frame-Options or CSP frame-ancestors in the page view when the compos browser extension is connected."
+  'group 'web 'type 'boolean)
+
 (define *web--frame-hosts* '())
 
 (define (web--frame-denied? headers)
@@ -1939,15 +1946,17 @@
 
 ;; K gets #t when URL's host lets the page sit in a window
 (define (web--framable url k)
-  (let ((known (assoc (web--host url) *web--frame-hosts*)))
-    (if known
-        (k (cadr known))
-        (http-get url '()
-          (lambda (r)
-            (let ((ok? (and (pair? r)
-                            (not (web--frame-denied? (or (plist-get r 'headers) '()))))))
-              (set! *web--frame-hosts* (cons (list (web--host url) ok?) *web--frame-hosts*))
-              (k ok?)))))))
+  (if (and browse-frame-via-extension (browser-connected?))
+      (k #t)
+      (let ((known (assoc (web--host url) *web--frame-hosts*)))
+        (if known
+            (k (cadr known))
+            (http-get url '()
+              (lambda (r)
+                (let ((ok? (and (pair? r)
+                                (not (web--frame-denied? (or (plist-get r 'headers) '()))))))
+                  (set! *web--frame-hosts* (cons (list (web--host url) ok?) *web--frame-hosts*))
+                  (k ok?))))))))
 
 (define (web--page-on! buf url)
   (buffer-set-local! buf 'browse-page #t)
