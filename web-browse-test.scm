@@ -504,6 +504,52 @@
       (set! *web--frame-hosts* '()))
     (t--web-kill-tabs!)))
 
+(deftest 'webkit-cookies-skip-a-session-bound-site
+  "a site in webkit-cookie-skip gets no cookies on its own; its subdomains neither; another site does"
+  (lambda ()
+    (let ((saved webkit-cookie-skip))
+      (set! webkit-cookie-skip '("linkedin.com"))
+      (check-true! (web--native-cookie-skip? "www.linkedin.com") "a subdomain is skipped")
+      (check-true! (web--native-cookie-skip? "linkedin.com") "the site is skipped")
+      (check-false! (web--native-cookie-skip? "notlinkedin.com") "a lookalike is not")
+      (check-false! (web--native-cookie-skip? "github.com") "another site is not")
+      (set! webkit-cookie-skip saved))))
+
+(deftest 'webkit-page-text-numbers-the-elements
+  "an agent reads a webkit page as its title, url, numbered elements and text"
+  (lambda ()
+    (check-equal!
+      (webkit--page-text (list 'title "T" 'url "https://x.test/" 'scroll 0 'height 900
+                               'elements (list (list 'ref 1 'tag "button" 'name "Go" 'visible #t)
+                                               (list 'ref 2 'tag "a" 'name "More" 'href "https://x.test/more"))
+                               'text "body"))
+      "# T\nhttps://x.test/\nscroll 0 of 900\n\n[1] button \"Go\"\n[2] a \"More\" (offscreen) -> https://x.test/more\n\nbody"
+      "each element is one line, by its number")))
+
+(deftest 'webkit-opens-the-page-itself
+  "M-x webkit opens a browse buffer that shows the live page, with https:// added"
+  (lambda ()
+    (let ((saved web--framable) (buf #f))
+      (dynamic-wind
+        (lambda () (set! web--framable (lambda (url k) (k #t))))
+        (lambda ()
+          (set! buf (with-current-buffer "*scratch*" (lambda () (webkit "example.com"))))
+          (check-true! (web--page? buf) "the page itself shows")
+          (check-equal! (buffer-local-value 'web-url buf) "https://example.com" "a bare host gets https://"))
+        (lambda ()
+          (set! web--framable saved)
+          (when (and buf (buffer-exists? buf)) (buffer-kill! buf)))))))
+
+(deftest 'browse-drops-a-repeated-menu
+  "a run of paragraphs that repeats the run before it is read once; short repeats and blank lines stay"
+  (lambda ()
+    (let ((menu "![@me](a.png)\n\nme Your personal account\n\n# Go to organization dashboard\n\n"))
+      (check-equal! (web--drop-repeats (string-append menu menu "- [Home](/)\n"))
+                    (string-append menu "- [Home](/)\n")
+                    "the menu sent twice is read once")
+      (check-equal! (web--drop-repeats "ok\n\nok\n") "ok\n\nok\n" "a short repeat stays")
+      (check-equal! (web--drop-repeats "one\n\n\ntwo\n") "one\n\n\ntwo\n" "blank lines come back as they were"))))
+
 (deftest 'browse-frame-via-extension-allows-framing-when-connected
   "when the extension is connected and browse-frame-via-extension is on, blocked hosts open in page view"
   (lambda ()
@@ -803,6 +849,20 @@
       (check-contains! found "# bundle.zip" "the note names the file")
       (check-contains! found "application/zip" "and its type")
       (check-contains! found "4 B" "and its size"))))
+
+(deftest 'parallel-fetches-never-share-a-body-file
+  "40 tasks, fewer than the slots, each take a file; no two are the same"
+  (lambda ()
+    (let round ((n 10))
+      (when (> n 0)
+        (let* ((tasks (map (lambda (i) (task-spawn (lambda () (web--body-file! "slot-test"))))
+                           (iota 40)))
+               (files (map (lambda (task) (task-await task 5000)) tasks)))
+          (let loop ((left files))
+            (when (pair? left)
+              (check-false! (member (car left) (cdr left)) "each file is taken once")
+              (loop (cdr left)))))
+        (round (- n 1))))))
 
 (deftest 'browser-bytes-land-in-a-file-byte-for-byte
   "the fetch op hands bytes back base64; nothing decodes them as text"

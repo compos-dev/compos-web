@@ -260,11 +260,16 @@
 (define (web--fetch-dir) (string-append (compos-temp-dir) "/browse-fetch"))
 
 (define (web--body-file! extension)
-  (set! *web--read-seq* (+ *web--read-seq* 1))
   (make-directory! (web--fetch-dir))
-  (string-append (web--fetch-dir) "/"
-                 (number->string (modulo *web--read-seq* *web--fetch-slots*))
-                 "." extension))
+  ;; Fetches run in parallel tasks: step and read under one lock, or two
+  ;; of them take the same slot and read each other's page.
+  (let ((seq (with-scheme-lock 'web-body-file
+               (lambda ()
+                 (set! *web--read-seq* (+ *web--read-seq* 1))
+                 *web--read-seq*))))
+    (string-append (web--fetch-dir) "/"
+                   (number->string (modulo seq *web--fetch-slots*))
+                   "." extension)))
 
 ;; A script is never read, and it breaks the parse of everything that is.
 ;; libxml2 starts a tag at a `<` before a letter, and `i<linkKeys.length`
@@ -1163,7 +1168,7 @@
     (web--calm-mark! buf)
     (buffer-set-local! buf 'modeline-info
       (string-append
-        (if (web--page? buf) "page · " (web--reading-label buf))
+        (if (web--page? buf) (if (webkit-frame?) "webkit · " "iframe · ") (web--reading-label buf))
         (or url "")
         (let ((age (cache-age-label buf)))
           (if age (string-append " · " age) ""))))))
@@ -1452,10 +1457,58 @@
       (message (if on "browse: a page" "browse: an index; RET opens a link beside it"))))
   'modes '(browse-mode))
 
+;; web--paragraph-runs — MD as paragraphs, each (TEXT . RAW): TEXT without
+;; the blank lines that end it, RAW with them, so joining RAW by newlines
+;; gives MD back.
+(define (web--paragraph-runs md)
+  (define (extend out blank)
+    (if (and (pair? out) (pair? blank))
+        (cons (cons (car (car out))
+                    (string-join (cons (cdr (car out)) (reverse blank)) "\n"))
+              (cdr out))
+        out))
+  (define (flush cur blank out)
+    (if (null? cur)
+        (extend out blank)
+        (cons (cons (string-join (reverse cur) "\n")
+                    (string-join (append (reverse cur) (reverse blank)) "\n"))
+              out)))
+  (let loop ((ls (string-split md "\n")) (cur '()) (blank '()) (out '()))
+    (cond ((null? ls) (reverse (flush cur blank out)))
+          ((equal? (string-trim (car ls)) "")
+           (loop (cdr ls) cur (cons (car ls) blank) out))
+          ((pair? blank)
+           (loop (cdr ls) (list (car ls)) '() (flush cur blank out)))
+          (else (loop (cdr ls) (cons (car ls) cur) blank out)))))
+
+(define (web--head lst k)
+  (if (or (= k 0) (null? lst)) '() (cons (car lst) (web--head (cdr lst) (- k 1)))))
+
+;; web--drop-repeats — MD without a run of up to eight paragraphs that
+;; repeats the run just before it. Sites send one menu twice, for wide and
+;; narrow screens, and the reader saw both (GitHub's account menu). A run
+;; under 40 characters stays: a short line may repeat on purpose.
+(define (web--drop-repeats md)
+  (let loop ((ps (web--paragraph-runs md)) (out '()))
+    (if (null? ps)
+        (string-join (map cdr (reverse out)) "\n")
+        (let* ((out (cons (car ps) out))
+               (k (let try ((k 1))
+                    (cond ((> k 8) #f)
+                          ((< (length out) (* 2 k)) #f)
+                          ((let ((a (map car (web--head out k)))
+                                 (b (map car (web--head (list-tail out k) k))))
+                             (and (equal? a b)
+                                  (> (apply + (map string-length a)) 40)))
+                           k)
+                          (else (try (+ k 1)))))))
+          (loop (cdr ps) (if k (list-tail out k) out))))))
+
 (define (web--render! buf md)
   (let* ((t0 (monotonic-ms))
          (url (buffer-local-value 'browse-url buf))
          (md (if url (web--absolute-images md url) md))
+         (md (web--drop-repeats md))
          ;; the calm reading folds what is left of the site's furniture; an
          ;; index's runs of links are its contents, not furniture
          (folded (if (and (equal? (buffer-local-value 'browse-reading buf) "calm")
@@ -1775,6 +1828,8 @@
 
 (define-command "browse-back" "Go back to the previous page"
   (lambda ()
+    (if (web--native-page? (current-buffer))
+        (webkit-back! (current-buffer) webkit--say)
     (let* ((buf (current-buffer))
            (h (or (buffer-local-value 'browse-history buf) '()))
            (here (buffer-local-value 'browse-url buf)))
@@ -1784,11 +1839,13 @@
             (when here (web--history-push! buf 'browse-forward here))
             (buffer-set-local! buf 'browse-history (cdr h))
             (web--goto-url! buf (web--entry-url (car h)) #f
-                            (web--entry-point (car h)))))))
+                            (web--entry-point (car h))))))))
   'modes '(browse-mode))
 
 (define-command "browse-forward" "Go forward to the page you came back from"
   (lambda ()
+    (if (web--native-page? (current-buffer))
+        (webkit-forward! (current-buffer) webkit--say)
     (let* ((buf (current-buffer))
            (f (or (buffer-local-value 'browse-forward buf) '()))
            (here (buffer-local-value 'browse-url buf)))
@@ -1798,7 +1855,7 @@
             (when here (web--history-push! buf 'browse-history here))
             (buffer-set-local! buf 'browse-forward (cdr f))
             (web--goto-url! buf (web--entry-url (car f)) #f
-                            (web--entry-point (car f)))))))
+                            (web--entry-point (car f))))))))
   'modes '(browse-mode))
 
 ;; the parent path, and the site root: the two directions a URL has
@@ -1825,6 +1882,8 @@
 ;; elsewhere without leaving the buffer
 (define-command "browse-hard-refresh" "Refetch the current page while bypassing cached responses"
   (lambda ()
+    (if (web--native-page? (current-buffer))
+        (webkit-reload! (current-buffer) webkit--say)
     (let* ((buf (current-buffer))
            (url (buffer-local-value 'browse-url buf)))
       (if (not url)
@@ -1836,11 +1895,15 @@
             ;; Do not mutate the canonical page URL. The cache-busting
             ;; request is handled by the fetch pipeline instead.
             (buffer-set-local! buf 'web-hard-refresh #t)
-            (cache-refresh! buf)))))
+            (cache-refresh! buf))))))
   'modes '(browse-mode))
 
 (define-command "browse-refresh" "Fetch a page: this one again, or another"
   (lambda ()
+    (if (web--native-page? (current-buffer))
+        (let ((buf (current-buffer)))
+          (web--read-url! "Go to: "
+            (lambda (u) (webkit-goto! buf u webkit--say))))
     (let* ((buf (current-buffer))
            (cur (buffer-local-value 'browse-url buf)))
       (if (not cur)
@@ -1863,7 +1926,7 @@
                                                       (buffer-point buf))
                                    (message "fetching…")
                                    (cache-refresh! buf))
-                                  (else (browse u)))))))))))
+                                  (else (browse u))))))))))))
   'modes '(browse-mode))
 
 ;; The switch re-reads the html this buffer already holds: one
@@ -1946,30 +2009,47 @@
 
 ;; K gets #t when URL's host lets the page sit in a window
 (define (web--framable url k)
-  (if (and browse-frame-via-extension (browser-connected?))
-      (k #t)
-      (let ((known (assoc (web--host url) *web--frame-hosts*)))
-        (if known
-            (k (cadr known))
-            (http-get url '()
-              (lambda (r)
-                (let ((ok? (and (pair? r)
-                                (not (web--frame-denied? (or (plist-get r 'headers) '()))))))
-                  (set! *web--frame-hosts* (cons (list (web--host url) ok?) *web--frame-hosts*))
-                  (k ok?))))))))
+  (cond ((webkit-frame?) (k #t))
+        ((and browse-frame-via-extension (browser-connected?)) (k #t))
+        (else
+         (let ((known (assoc (web--host url) *web--frame-hosts*)))
+           (if known
+               (k (cadr known))
+               (http-get url '()
+                 (lambda (r)
+                   (let ((ok? (and (pair? r)
+                                   (not (web--frame-denied? (or (plist-get r 'headers) '()))))))
+                     (set! *web--frame-hosts* (cons (list (web--host url) ok?) *web--frame-hosts*))
+                     (k ok?)))))))))
 
 (define (web--page-on! buf url)
   (buffer-set-local! buf 'browse-page #t)
   (buffer-set-local! buf 'web-url url)
   (buffer-set-local! buf 'render-mode "web")
+  ;; in the desktop app the page is a native view, signed in with Chrome's
+  ;; cookies the first time a site shows (webkit.scm)
+  (when (webkit-frame?) (web--native-cookies! url (selected-frame) #f #f))
   (web--update-modeline! buf))
+
+;; web--native-page? — BUF shows the page itself in a native view: back,
+;; forward, refresh and g drive that view instead of the reader
+(define (web--native-page? buf)
+  (and (web--page? buf) (webkit-frame?)))
+
+;; the reader text follows the page the native view went to, when it shows
+(define (web--reader-follow! buf)
+  (let ((url (buffer-local-value 'browse-reader-stale buf)))
+    (when url
+      (buffer-set-local! buf 'browse-reader-stale #f)
+      (web--goto-url! buf url #t))))
 
 ;; the page itself, when the site allows it. DENIED runs when it does
 ;; not: R moves on to calm, and a page reached by l, r or g stays text.
 (define (web--page-show! buf &optional denied)
   (let ((url (buffer-local-value 'browse-url buf)))
-    (if (not url)
-        (message "no page here")
+    (cond
+      ((not url) (message "no page here"))
+      (else
         (web--framable url
           (lambda (ok?)
             (when (and (buffer-exists? buf) (equal? (buffer-local-value 'browse-url buf) url))
@@ -1978,7 +2058,7 @@
                   (begin
                     (message (string-append (web--host url) " cannot be shown in a window — o opens it"))
                     (web--page-hide! buf)
-                    (when denied (denied))))))))))
+                    (when denied (denied)))))))))))
 
 ;; preview-mode sets the markdown renderer whenever the mode comes up
 ;; again; a tab that shows the page itself keeps showing it.
@@ -1988,6 +2068,7 @@
 
 (define (web--page-hide! buf)
   (when (web--page? buf)
+    (web--reader-follow! buf)
     (buffer-set-local! buf 'browse-page #f)
     (buffer-set-local! buf 'web-url #f)
     (buffer-set-local! buf 'render-mode #f)
@@ -2318,21 +2399,14 @@ whole document. R cycles calm, full and the page itself.")
     ("s-RET" "browse-follow-new-tab")
     ("M-RET" "browse-follow-other-window")
     ("TAB" "browse-next-link")
-    ;; n and p go from section to section; the arrows and TAB step links
+    ("S-TAB" "browse-prev-link")
+    ;; n/p go from section to section; M-n/M-p walk landmarks; TAB/S-TAB step links
     ("n" "morg-next-heading")
     ("p" "morg-previous-heading")
     ("l" "browse-back")
     ("r" "browse-hard-refresh")
     ("M-<left>" "browse-back")
     ("M-<right>" "browse-forward")
-    ;; reading-mode steps sections, paragraphs and links in the page; the
-    ;; paragraph keys reach here only with it off, and morg walks the
-    ;; landmarks of the Markdown instead
-    ("{" "morg-previous-landmark")
-    ("}" "morg-next-landmark")
-    ;; the Meta arrows are the editor's: the window beside this one
-    ("M-<up>" "scroll-other-window-down")
-    ("M-<down>" "scroll-other-window")
     ("u" "browse-up")
     ("t" "browse-top")
     ("g" "browse-refresh")
@@ -2344,8 +2418,8 @@ whole document. R cycles calm, full and the page itself.")
     ("b" "bookmark-set")
     ("B" "list-bookmarks")
     ("s" "browse-list-tabs")
-    ("M-n" "browse-next-tab")
-    ("M-p" "browse-prev-tab")
+    ("M-n" "morg-next-landmark")
+    ("M-p" "morg-previous-landmark")
     ("R" "browse-toggle-reading")
     ("i" "browse-index-toggle")
     ("C-c C-v" "browse-cycle-view")
@@ -2354,14 +2428,15 @@ whole document. R cycles calm, full and the page itself.")
 (mode-doc! "browse-mode"
   "A web page as readable text, in one of two readings. Calm shows
 the article alone; full shows the whole document. R cycles calm,
-full and the page itself, live in this window, where the site
-allows it, without fetching again; calm-mode turns calm on and off. RET follows the link at point,
+full and the page itself: in the desktop app its webkit buffer, the
+real page in a native view, else live in this window where the site
+allows it; calm-mode turns calm on and off. RET follows the link at point,
 s-RET opens it as its own tab, and M-RET opens it beside this page as
 its child: every link the page opens takes that one window. A page that
 is mostly links into its site is an index: RET opens beside it too, and
 on the page you opened N and P walk the index's links and ^ goes back
-to it. i decides whether this page is an index. } and { and TAB go from link to link, Down and Up from paragraph to
-paragraph, and n and p from section to section; M-g i lists the
+to it. i decides whether this page is an index. TAB and S-TAB go from link to link, Down and Up from paragraph to
+paragraph, and n/p or M-n/M-p from section to section; M-g i lists the
 sections. M-<down> and M-<up> scroll the other window. l and M-<left>
 go back, r and M-<right> go forward, and both return to the line
 you left. u goes to the parent path, t to the site root. g asks
@@ -2503,6 +2578,16 @@ the tabs. C-s searches to any link.")
 (define-command "browse" "Open a web page as readable text in a buffer"
   (interactive (lambda (k) (web--read-url! "URL: " (lambda (url) (k (list url))))))
   browse)
+
+;; webkit — browse, with the page itself showing in place of the reading
+(define (webkit url)
+  (let ((buf (browse url)))
+    (web--page-show! buf)
+    buf))
+
+(define-command "webkit" "Open a web page itself, live, in a browse buffer; R there cycles to the reading"
+  (interactive (lambda (k) (web--read-url! "WebKit URL: " (lambda (url) (k (list url))))))
+  webkit)
 
 (define-command "browse-other-window" "Open a web page as readable text in another window"
   (interactive (lambda (k) (web--read-url! "URL in other window: " (lambda (url) (k (list url))))))
@@ -3397,3 +3482,6 @@ the tabs. C-s searches to any link.")
 ;; xslt.scm learns the site parsers browse reads with. use-package loads
 ;; only web.scm, so web loads it; it calls web's helpers, so it comes last.
 (require 'xslt)
+;; webkit.scm is the page itself, in the desktop app's native view; browse's
+;; R shows it there (web--page-show!)
+(require 'webkit)
