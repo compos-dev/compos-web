@@ -2587,7 +2587,8 @@ the tabs. C-s searches to any link.")
 
 (define-command "webkit" "Open a web page itself, live, in a browse buffer; R there cycles to the reading"
   (interactive (lambda (k) (web--read-url! "WebKit URL: " (lambda (url) (k (list url))))))
-  webkit)
+  webkit
+  'public #t)
 
 (define-command "browse-other-window" "Open a web page as readable text in another window"
   (interactive (lambda (k) (web--read-url! "URL in other window: " (lambda (url) (k (list url))))))
